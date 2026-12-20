@@ -10,13 +10,14 @@ const BASE = () => String(global.APIs?.evogb?.url || 'https://api.evogb.org').re
 const KEY = () => global.APIs?.evogb?.key || 'Apex-Predator2010'
 const QUALITIES = ['144p', '240p', '360p', '480p', '720p', '1080p']
 const DEFAULT_QUALITY = '480p'
-const MAX_SECONDS = 60 * 60
-const MAX_BYTES = 300 * 1024 * 1024
+const MAX_SECONDS = 2 * 60 * 60
+const DOC_AFTER_SECONDS = 30 * 60
+const MAX_BYTES = 1024 * 1024 * 1024
 const API_TIMEOUT = 45000
 const SEARCH_TIMEOUT = 9000
 const INFO_GRACE = 4000
-const DL_TIMEOUT = 10 * 60 * 1000
-const COPY_TIMEOUT = 5 * 60 * 1000
+const DL_TIMEOUT = 25 * 60 * 1000
+const COPY_TIMEOUT = 10 * 60 * 1000
 const ENCODE_TIMEOUT = 15 * 60 * 1000
 const HEDGE_MS = 8000
 const CNV_DELAY = 3000
@@ -27,6 +28,7 @@ const CACHE_TTL = 15 * 60 * 1000
 const CACHE_MAX_BYTES = 1024 * 1024 * 1024
 const CACHE_MAX_FILE = 60 * 1024 * 1024
 const SWEEP_EVERY = 60 * 1000
+const DOC_CMDS = new Set(['mp4doc', 'ytvdoc', 'videodoc'])
 const CNV = 'https://cnv.cx/v2'
 const FRAME = 'https://frame.y2meta-uk.com'
 const UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36'
@@ -382,7 +384,11 @@ async function idInfo(videoId) {
 
 const getInfo = (videoId, input) => (videoId ? idInfo(videoId) : searchInfo(input))
 
-async function sendCard(sock, chatId, info, quality, options) {
+async function sendCard(sock, chatId, info, quality, options, asDoc) {
+  const wait = asDoc
+    ? '> ❒ _Preparando tu documento..._'
+    : '> ✧ _Descargando tu video..._'
+  const long = asDoc && info.seconds > DOC_AFTER_SECONDS ? '\n> ✦ Dura más de 30 min, por eso va como documento.' : ''
   const caption =
     `${head('𝗩𝗜𝗗𝗘𝗢')}\n\n` +
     `♬˚₊‧⋆｡˚ *${info.title}* ˚｡⋆‧₊˚♬\n\n` +
@@ -390,8 +396,9 @@ async function sendCard(sock, chatId, info, quality, options) {
     `${row('ⴵ', 'ᴅᴜʀᴀᴄɪóɴ', info.seconds ? fmtTime(info.seconds) : 'Desconocida')}\n` +
     `${row('❀', 'ᴠɪsᴛᴀs', info.views ? info.views.toLocaleString() : 'Desconocido')}\n` +
     `${row('♫', 'ᴄᴀʟɪᴅᴀᴅ', quality)}\n` +
+    (asDoc ? `${row('❒', 'ꜰᴏʀᴍᴀᴛᴏ', 'Documento')}\n` : '') +
     `➩⋆˚₊‧✧ ʟɪɴᴋ ⟢ ${info.url}\n\n` +
-    `> ✧ _Descargando tu video..._`
+    `${wait}${long}`
   if (info.thumbnail) {
     try {
       return await sock.sendMessage(chatId, { image: { url: info.thumbnail }, caption }, options)
@@ -427,25 +434,17 @@ async function download(url, dest, headers) {
     clearTimeout(timer)
   }
 }
-const looksLikeMedia = (file) => {
-  try {
-    const st = fs.statSync(file)
-    if (!st.isFile() || st.size < 1024) return false
 
+function looksLikeMedia(file) {
+  try {
     const fd = fs.openSync(file, 'r')
     try {
-      const buf = Buffer.alloc(64)
-      const n = fs.readSync(fd, buf, 0, 64, 0)
-      const head = buf.slice(0, n).toString('utf8').trimStart().toLowerCase()
-      if (
-        head.startsWith('<!doctype') ||
-        head.startsWith('<html') ||
-        head.startsWith('{') ||
-        head.startsWith('[')
-      ) {
-        return false
-      }
-      return true
+      const buf = Buffer.alloc(16)
+      const n = fs.readSync(fd, buf, 0, 16, 0)
+      if (n < 12) return false
+      const box = buf.toString('latin1', 4, 8)
+      if (['ftyp', 'moov', 'mdat', 'free', 'wide', 'skip'].includes(box)) return true
+      return buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3
     } finally {
       fs.closeSync(fd)
     }
@@ -551,7 +550,11 @@ async function normalize(input, output, info) {
   return ok
 }
 
-async function sendVideo(sock, chatId, file, content, options) {
+async function sendVideo(sock, chatId, file, content, options, asDoc) {
+  if (asDoc) {
+    await sock.sendMessage(chatId, { document: { url: file }, ...content }, options)
+    return
+  }
   try {
     await sock.sendMessage(chatId, { video: { url: file }, ...content }, options)
   } catch (e) {
@@ -567,14 +570,15 @@ const videoCaption = (title, quality, seconds, note) =>
   (note ? `\n> ✧ ${note}` : '')
 
 export default {
-  command: ['mp4', 'ytvideo', 'ytv'],
+  command: ['mp4', 'ytvideo', 'ytv', 'mp4doc', 'ytvdoc', 'videodoc'],
   category: 'downloads',
-  description: 'descarga un video de youtube en mp4.',
+  description: 'descarga un video de youtube en mp4; mp4doc lo envía como documento.',
   run: async ({ msg, sock, args, text, usedPrefix, command, isOwner, isDev, isStaff }) => {
     const chatId = msg.chat || msg.key?.remoteJid
     const options = String(chatId).endsWith('@newsletter') ? undefined : { quoted: msg }
     const prefix = usedPrefix || '#'
     const react = (emoji) => sock.sendMessage(chatId, { react: { text: emoji, key: msg.key } }).catch(() => {})
+    const forceDoc = DOC_CMDS.has(String(command).toLowerCase())
 
     const raw = String(text || (Array.isArray(args) ? args.join(' ') : '')).trim()
     const parts = raw.split(/\s+/).filter(Boolean)
@@ -587,7 +591,8 @@ export default {
         `${row('ⴵ', 'ᴇᴊᴇᴍᴘʟᴏ', `${prefix}${command} https://youtu.be/dQw4w9WgXcQ 720p`)}\n` +
         `${row('❀', 'ᴄᴀʟɪᴅᴀᴅᴇs', QUALITIES.join(' · '))}\n` +
         `${row('♫', 'ᴘᴏʀ ᴅᴇꜰᴇᴄᴛᴏ', DEFAULT_QUALITY)}\n` +
-        `${row('➩', 'ʟíᴍɪᴛᴇ', `${MAX_SECONDS / 60} minutos`)}`
+        `${row('➩', 'ʟíᴍɪᴛᴇ', `${MAX_SECONDS / 3600} horas`)}\n` +
+        `${row('❒', 'ᴅᴏᴄᴜᴍᴇɴᴛᴏ', `más de ${DOC_AFTER_SECONDS / 60} min o con ${prefix}mp4doc`)}`
       )
     }
 
@@ -628,12 +633,14 @@ export default {
       const cacheId = videoId || info?.videoId
       if (!hit && info?.videoId) hit = await readCache(info.videoId, quality)
 
-      if (info) await sendCard(sock, chatId, info, quality, options).catch(() => {})
+      const docNow = forceDoc || (info?.seconds || 0) > DOC_AFTER_SECONDS
+
+      if (info) await sendCard(sock, chatId, info, quality, options, docNow).catch(() => {})
 
       if (hit) {
         const caption = videoCaption(info?.title || 'Video', quality, info?.seconds || 0, '')
         const t0 = Date.now()
-        await sendVideo(sock, chatId, hit, { mimetype: 'video/mp4', fileName: `${String(info?.title || 'video').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 80) || 'video'}.mp4`, caption }, options)
+        await sendVideo(sock, chatId, hit, { mimetype: 'video/mp4', fileName: `${String(info?.title || 'video').replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 80) || 'video'}.mp4`, caption }, options, docNow)
         console.log(`[mp4] cache envio ${Date.now() - t0}ms`)
         react('✅')
         return
@@ -659,12 +666,15 @@ export default {
       const probed = await probe(tmpIn)
       if (probed.seconds && probed.seconds > MAX_SECONDS) throw tooLong(probed.seconds, info?.title || data.title)
 
+      const seconds = probed.seconds || data.seconds || info?.seconds || 0
+      const asDoc = forceDoc || seconds > DOC_AFTER_SECONDS
+      const canFix = isCompatible(probed) || seconds <= DOC_AFTER_SECONDS
+
       let file = tmpIn
-      if (probed.ok && (!isCompatible(probed) || needsRemux(tmpIn)) && await normalize(tmpIn, tmpOut, probed)) {
+      if (probed.ok && (!isCompatible(probed) || needsRemux(tmpIn)) && canFix && await normalize(tmpIn, tmpOut, probed)) {
         file = tmpOut
       }
 
-      const seconds = probed.seconds || data.seconds || info?.seconds || 0
       const title = info?.title || data.title || 'video'
       const safeName = String(title).replace(/[\\/:*?"<>|]/g, '').trim().slice(0, 80) || 'video'
       const fellBack = data.tried !== data.asked
@@ -672,10 +682,10 @@ export default {
       const caption = videoCaption(title, shownQuality, seconds, fellBack ? `${data.asked} no disponible` : '')
 
       const t2 = Date.now()
-      await sendVideo(sock, chatId, file, { mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption }, options)
-      console.log(`[mp4] envio ${Date.now() - t2}ms`)
+      await sendVideo(sock, chatId, file, { mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption }, options, asDoc)
+      console.log(`[mp4] envio ${asDoc ? 'documento' : 'video'} ${Date.now() - t2}ms`)
 
-      if (!fellBack) await writeCache(cacheId, shownQuality, file)
+      if (!fellBack) await writeCache(cacheId, quality, file)
 
       react('✅')
     } catch (e) {
