@@ -427,6 +427,32 @@ async function download(url, dest, headers) {
     clearTimeout(timer)
   }
 }
+const looksLikeMedia = (file) => {
+  try {
+    const st = fs.statSync(file)
+    if (!st.isFile() || st.size < 1024) return false
+
+    const fd = fs.openSync(file, 'r')
+    try {
+      const buf = Buffer.alloc(64)
+      const n = fs.readSync(fd, buf, 0, 64, 0)
+      const head = buf.slice(0, n).toString('utf8').trimStart().toLowerCase()
+      if (
+        head.startsWith('<!doctype') ||
+        head.startsWith('<html') ||
+        head.startsWith('{') ||
+        head.startsWith('[')
+      ) {
+        return false
+      }
+      return true
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return false
+  }
+}
 
 function needsRemux(file) {
   try {
@@ -649,7 +675,7 @@ export default {
       await sendVideo(sock, chatId, file, { mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption }, options)
       console.log(`[mp4] envio ${Date.now() - t2}ms`)
 
-      if (!fellBack) await writeCache(cacheId, quality, file)
+      if (!fellBack) await writeCache(cacheId, shownQuality, file)
 
       react('✅')
     } catch (e) {
