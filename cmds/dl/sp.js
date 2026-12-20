@@ -75,7 +75,12 @@ const secondsOf = (d) => {
 
 const normalize = (d, via) => {
   const dl = pickDl(d)
-  if (!dl) return null
+  if (!dl) {
+    console.warn(`[spotify] normalize (${via}): sin URL de descarga válida en respuesta`, {
+      keys: d && typeof d === 'object' ? Object.keys(d) : typeof d
+    })
+    return null
+  }
   return {
     dl,
     via,
@@ -89,43 +94,85 @@ const normalize = (d, via) => {
 }
 
 async function callApi(route, params) {
+  const url = `${BASE()}${route}`
+  console.log(`[spotify] callApi -> ${url}`, { hasKey: Boolean(KEY()), params })
   try {
-    const res = await http_.get(`${BASE()}${route}`, {
+    const res = await http_.get(url, {
       params: { ...params, key: KEY() },
       timeout: API_TIMEOUT,
       headers: { accept: 'application/json' }
     })
     const body = res.data
-    if (body?.status === false) return null
+    console.log(`[spotify] callApi <- ${route} (HTTP ${res.status})`, {
+      status: body?.status,
+      hasData: Boolean(body?.data),
+      hasResult: Boolean(body?.result),
+      message: body?.message || body?.msg || body?.error
+    })
+    if (body?.status === false) {
+      console.warn(`[spotify] callApi ${route}: status === false`, body)
+      return null
+    }
     const d = body?.data || body?.result
-    if (!d || typeof d !== 'object') return null
+    if (!d || typeof d !== 'object') {
+      console.warn(`[spotify] callApi ${route}: data/result vacío o no es objeto`, body)
+      return null
+    }
     return Array.isArray(d) ? d[0] || null : d
-  } catch {
+  } catch (err) {
+    console.error(`[spotify] callApi error en ${route}:`, {
+      message: err?.message,
+      code: err?.code,
+      httpStatus: err?.response?.status,
+      responseData: err?.response?.data
+    })
     return null
   }
 }
 
 async function searchTrack(q) {
+  const url = `${BASE()}/search/spotify`
+  console.log(`[spotify] searchTrack -> "${q}"`, { hasKey: Boolean(KEY()) })
   try {
-    const res = await http_.get(`${BASE()}/search/spotify`, {
+    const res = await http_.get(url, {
       params: { query: q, q, key: KEY() },
       timeout: SEARCH_TIMEOUT,
       headers: { accept: 'application/json' }
     })
     const body = res.data
-    if (body?.status === false) return null
+    console.log(`[spotify] searchTrack <- HTTP ${res.status}`, {
+      status: body?.status,
+      count: Array.isArray(body?.result ?? body?.data) ? (body?.result ?? body?.data).length : null,
+      message: body?.message || body?.msg || body?.error
+    })
+    if (body?.status === false) {
+      console.warn('[spotify] searchTrack: status === false', body)
+      return null
+    }
     const list = body?.result ?? body?.data
     const t = Array.isArray(list) ? list[0] : null
-    if (!t) return null
+    if (!t) {
+      console.warn('[spotify] searchTrack: no se encontraron resultados en la lista')
+      return null
+    }
     const link = str(t.link) || str(t.url) || str(t.spotify_url)
-    if (!link) return null
+    if (!link) {
+      console.warn('[spotify] searchTrack: primer resultado sin link válido', t)
+      return null
+    }
     return {
       link,
       title: str(t.title) || str(t.name),
       artist: artistOf(t),
       cover: str(t.image) || str(t.cover) || str(t.thumbnail)
     }
-  } catch {
+  } catch (err) {
+    console.error('[spotify] searchTrack error:', {
+      message: err?.message,
+      code: err?.code,
+      httpStatus: err?.response?.status,
+      responseData: err?.response?.data
+    })
     return null
   }
 }
@@ -180,7 +227,10 @@ function race(tasks) {
       if (i < 0 || over) return
       pending.splice(i, 1)
       active++
-      t.run().then(settle, () => settle(null))
+      t.run().then(settle, (err) => {
+        console.error(`[spotify] task "${t.name}" falló:`, err?.message || err)
+        settle(null)
+      })
     }
     for (const t of tasks) {
       if (t.delay > 0) timers.push(setTimeout(() => launch(t), t.delay))
@@ -191,15 +241,24 @@ function race(tasks) {
 
 async function resolveTrack(input) {
   const t0 = Date.now()
-  const tasks = isSpotifyUrl(input)
+  const isUrl = isSpotifyUrl(input)
+  console.log(`[spotify] resolveTrack inicio`, { input, isSpotifyUrl: isUrl, base: BASE(), hasKey: Boolean(KEY()) })
+  const tasks = isUrl
     ? [{ name: 'dl', delay: 0, run: () => viaUrl(input) }]
     : [
         { name: 'spotifyplay', delay: 0, run: () => viaPlay(input) },
         { name: 'search+dl', delay: STAGGER_MS, run: () => viaSearch(input) }
       ]
   const found = await race(tasks)
-  if (!found) return null
-  console.log(`[spotify] api ${found.via} ${Date.now() - t0}ms`)
+  if (!found) {
+    console.warn(`[spotify] resolveTrack sin resultado tras ${Date.now() - t0}ms para:`, input)
+    return null
+  }
+  console.log(`[spotify] api ${found.via} ${Date.now() - t0}ms`, {
+    title: found.title,
+    artist: found.artist,
+    hasDl: Boolean(found.dl)
+  })
   const other = tasks.find((t) => t.name !== found.via)
   return { ...found, fallback: other ? other.run : null }
 }
@@ -221,32 +280,41 @@ async function sendCard(sock, chatId, track, options) {
   if (track.cover) {
     try {
       return await sock.sendMessage(chatId, { image: { url: track.cover }, caption }, options)
-    } catch {}
+    } catch (err) {
+      console.warn('[spotify] sendCard con portada falló, enviando solo texto:', err?.message || err)
+    }
   }
   return sock.sendMessage(chatId, { text: caption }, options)
 }
 
 async function getBuffer(url) {
+  console.log('[spotify] getBuffer descargando:', url)
   const res = await http_.get(url, {
     responseType: 'arraybuffer',
     timeout: 120000,
     maxContentLength: MAX_BUFFER,
     maxBodyLength: MAX_BUFFER
   })
-  return Buffer.from(res.data)
+  const buf = Buffer.from(res.data)
+  console.log('[spotify] getBuffer completado:', { bytes: buf.length, contentType: res.headers?.['content-type'] })
+  return buf
 }
 
 async function deliver({ sock, chatId, track, options }) {
   const name = clean([track.artist, track.title].filter(Boolean).join(' - ')) || 'spotify'
   const content = { mimetype: 'audio/mpeg', fileName: `${name}.mp3` }
-  const cardP = sendCard(sock, chatId, track, options).catch(() => {})
+  const cardP = sendCard(sock, chatId, track, options).catch((err) => {
+    console.error('[spotify] cardP error:', err?.message || err)
+  })
   const sendBuffer = async (d) => {
     const buf = await getBuffer(d.dl)
     await cardP
+    console.log('[spotify] enviando audio como buffer a:', chatId)
     await sock.sendMessage(chatId, { audio: buf, ...content }, options)
   }
   const sendUrl = async (d) => {
     await cardP
+    console.log('[spotify] enviando audio por URL directa a:', chatId, d.dl)
     await sock.sendMessage(chatId, { audio: { url: d.dl }, ...content }, options)
   }
   const t0 = Date.now()
@@ -259,7 +327,11 @@ async function deliver({ sock, chatId, track, options }) {
     } catch (e2) {
       console.error('[spotify] envío url:', e2?.message || e2)
       const alt = track.fallback ? await track.fallback() : null
-      if (!alt) throw e2
+      if (!alt) {
+        console.error('[spotify] sin fallback disponible tras fallar buffer y url')
+        throw e2
+      }
+      console.log('[spotify] usando fallback alternativo:', alt.via)
       await sendBuffer(alt)
     }
   }
@@ -275,10 +347,20 @@ export default {
     const options = noQuote(chatId) ? undefined : { quoted: msg }
     const prefix = usedPrefix || '#'
     const react = (emoji) => sock.sendMessage(chatId, { react: { text: emoji, key: msg.key } }).catch(() => {})
-    const say = (t) => sock.sendMessage(chatId, { text: t }, options).catch(() => {})
+    const say = (t) => sock.sendMessage(chatId, { text: t }, options).catch((err) => {
+      console.error('[spotify] say error al enviar mensaje:', err?.message || err)
+    })
 
     const raw = String(text || (Array.isArray(args) ? args.join(' ') : '')).trim()
     const input = raw.split(/\s+/).filter(Boolean).join(' ')
+    console.log('[spotify] run ejecutado', {
+      command,
+      chatId,
+      sender: msg.sender || msg.key?.participant,
+      input: input || '(vacío)',
+      hasSockSend: typeof sock?.sendMessage === 'function'
+    })
+
     if (!input) {
       return say(
         `♫₊˚｡･:*:･ﾟ★ 𝗦𝗣𝗢𝗧𝗜𝗙𝗬 ★ﾟ･:*:･｡˚₊♬\n\n` +
@@ -290,7 +372,10 @@ export default {
 
     if (!(isOwner || isDev || isStaff)) {
       const wait = onCooldown(msg.sender || msg.key?.participant || chatId)
-      if (wait) return say(`《✧》Espera *${wait}s* para volver a usar este comando.`)
+      if (wait) {
+        console.log('[spotify] bloqueado por cooldown:', { wait, chatId })
+        return say(`《✧》Espera *${wait}s* para volver a usar este comando.`)
+      }
     }
 
     react('🕒')
@@ -301,7 +386,7 @@ export default {
       await deliver({ sock, chatId, track, options })
       react('✅')
     } catch (e) {
-      console.error('[spotify]', e?.message || e)
+      console.error('[spotify] error final en run:', e?.message || e, e?.stack || '')
       react('❌')
       say(e?.user ? `《✧》${e.message}` : 'No se pudo completar la descarga, intenta de nuevo.')
     }
