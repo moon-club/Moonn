@@ -14,8 +14,8 @@ export default {
     const m = msg
 
     const permitidos = [
-      '584164360565',
-      '',
+      '584148014097',
+      '593989068253',
       '',
       '',
       '',
