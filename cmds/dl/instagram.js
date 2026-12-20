@@ -76,7 +76,7 @@ async function searchInstagram(query) {
 }
 
 export default {
-  command: ['igsearch', 'igs', 'instasearch'],
+  command: ['igsearch', 'ig', 'instasearch', 'instagram', 'Instagram'],
   category: 'downloads',
   description: 'Buscar videos en Instagram.',
   run: async ({ msg, sock, args, usedPrefix, command, isOwner, isDev, isStaff }) => {
