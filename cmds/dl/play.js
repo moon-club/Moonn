@@ -1,335 +1,478 @@
 import axios from 'axios'
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import yts from 'yt-search'
-import { getBuffer } from '#serialize'
+import http from 'node:http'
+import https from 'node:https'
 
-const YT = 'https://www.youtube.com'
+const BASE = () => String(global.APIs?.evogb?.url || 'https://api.evogb.org').replace(/\/$/, '')
+const KEY = () => global.APIs?.evogb?.key || 'Apex-Predator2010'
+
+const MAX_SECONDS = 60 * 60
+const AUDIO_MAX_SECONDS = 30 * 60
+const COOLDOWN_MS = 15 * 1000
+const API_TIMEOUT = 30000
+const SEARCH_TIMEOUT = 9000
+const INFO_GRACE = 4000
+const STAGGER_MS = 5000
+const MAX_BUFFER = 64 * 1024 * 1024
 const CNV = 'https://cnv.cx/v2'
 const FRAME = 'https://frame.y2meta-uk.com'
 const UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36'
-const FALLBACK = { key: 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', version: '2.20261002.10.00' }
+const CNV_HEADERS = { 'user-agent': UA, referer: `${FRAME}/`, origin: FRAME }
 
-const MP4_QUALITIES = [1080, 720, 480, 360, 240, 144]
-const MP3_QUALITIES = [320, 256, 128]
-const DEFAULT_MP4 = 360
-const DEFAULT_MP3 = 128
-const MAX_SECONDS = 10 * 60
-const TIMEOUT_MS = 10 * 60 * 1000
+const CACHE_DIR = path.join(process.cwd(), 'tmp', 'play-cache')
+const CACHE_TTL = 15 * 60 * 1000
+const CACHE_MAX_BYTES = 1024 * 1024 * 1024
+const CACHE_MAX_FILE = 30 * 1024 * 1024
+const SWEEP_EVERY = 60 * 1000
+const DOC_CMDS = new Set(['playdoc', 'mp3doc'])
+const cooldowns = new Map()
+let lastSweep = 0
 
-const yt = axios.create({ timeout: 15000, headers: { 'User-Agent': UA, 'Content-Type': 'application/json', Origin: YT, Referer: YT + '/' } })
-const cnv = axios.create({ timeout: 15000, headers: { 'User-Agent': UA, Referer: FRAME + '/', Origin: FRAME } })
+const http_ = axios.create({
+  httpAgent: new http.Agent({ keepAlive: true, maxSockets: 16 }),
+  httpsAgent: new https.Agent({ keepAlive: true, maxSockets: 16 }),
+  headers: { 'user-agent': 'Mozilla/5.0' }
+})
 
-const withTimeout = (promise, ms, name) => Promise.race([
-  promise,
-  new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout ${name} ${ms}ms`)), ms))
-])
-
-const txt = (o) => (o ? o.simpleText || (o.runs ? o.runs.map((r) => r.text).join('') : null) : null) || null
-function collect(node, out) {
-  if (Array.isArray(node)) { for (const n of node) collect(n, out); return }
-  if (!node || typeof node !== 'object') return
-  if (node.videoRenderer) out.push(node.videoRenderer)
-  for (const k in node) { if (k !== 'videoRenderer') collect(node[k], out) }
+const userError = (m, raw = false) => Object.assign(new Error(m), { user: true, raw })
+const withTimeout = (p, ms) => {
+  let t
+  const timeout = new Promise((r) => { t = setTimeout(() => r(null), ms) })
+  return Promise.race([p, timeout]).finally(() => clearTimeout(t))
 }
-const toSeconds = (d) => (d ? d.split(':').reverse().reduce((a, v, i) => a + Number(v) * 60 ** i, 0) : 0)
+const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+const watchUrl = (id) => `https://www.youtube.com/watch?v=${id}`
+const thumbUrl = (id) => `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+const noQuote = (chatId) => String(chatId).endsWith('@newsletter')
+const clean = (t = '') => String(t).replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80)
+const tooLong = (secs, title) => userError(
+  `♫₊˚｡･:*:･ﾟ★ 𝗟𝗜𝗠𝗜𝗧𝗘 ★ﾟ･:*:･｡˚₊♬\n\n` +
+  (title ? `♬˚₊‧⋆｡˚ *${title}* ˚｡⋆‧₊˚♬\n` : '') +
+  `✦⋆˚₊‧ Supera el límite de duración\n\n` +
+  `ⴵ⋆˚₊‧✧ ᴅᴜʀᴀ ⟢ \`${fmtTime(secs)}\`\n` +
+  `❖⋆˚₊‧✧ ʟíᴍɪᴛᴇ ⟢ \`${fmtTime(MAX_SECONDS)}\`\n\n` +
+  `> ✧ _Prueba con una canción más corta._`,
+  true
+)
 
-async function getConfig() {
-  try {
-    const res = await withTimeout(axios.get(YT + '/?hl=en', { timeout: 10000, headers: { 'User-Agent': UA, Cookie: 'CONSENT=YES+1; SOCS=CAI' } }), 8000, 'getConfig')
-    const html = String(res.data)
-    const key = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/)
-    const version = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/)
-    return { key: key ? key[1] : FALLBACK.key, version: version ? version[1] : FALLBACK.version }
-  } catch { return FALLBACK }
-}
-
-async function searchFirst(query) {
-  try {
-    const r = await yts(query)
-    const v = r.videos?.[0]
-    if (v) {
-      return {
-        videoId: v.videoId,
-        title: v.title || 'Sin título',
-        channel: v.author?.name || 'Desconocido',
-        duration: v.timestamp,
-        seconds: v.seconds,
-        timestamp: v.timestamp,
-        views: v.views,
-        thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
-        url: `https://www.youtube.com/watch?v=${v.videoId}`,
-        author: v.author
-      }
-    }
-  } catch {}
-  try {
-    const cfg = await getConfig()
-    const res = await yt.post(`${YT}/youtubei/v1/search?key=${cfg.key}&prettyPrint=false`, { context: { client: { clientName: 'WEB', clientVersion: cfg.version, hl: 'es', gl: 'CO' } }, query, params: 'EgIQAQ==' }, { headers: { 'X-Youtube-Client-Name': '1', 'X-Youtube-Client-Version': cfg.version } })
-    const found = []
-    collect(res.data, found)
-    const v = found.find((x) => x.videoId)
-    if (!v) return null
-    return { videoId: v.videoId, title: txt(v.title) || 'Sin título', channel: txt(v.ownerText) || 'Desconocido', duration: txt(v.lengthText), thumbnail: `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`, url: `https://www.youtube.com/watch?v=${v.videoId}` }
-  } catch { return null }
+const toSeconds = (d) => {
+  if (d === undefined || d === null || d === '') return 0
+  if (typeof d === 'number') return d
+  const s = String(d).trim()
+  if (/^\d+$/.test(s)) return Number(s)
+  const p = s.split(':').map(Number)
+  if (p.some(isNaN)) return 0
+  return p.reduce((a, v) => a * 60 + v, 0)
 }
 
-function extractVideoId(input) {
-  const s = String(input).trim()
-  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s
-  const m = s.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/|music\.youtube\.com\/.*v=))([A-Za-z0-9_-]{11})/)
+const fmtTime = (sec = 0) => {
+  const s = Math.floor(Number(sec) || 0)
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const r = String(s % 60).padStart(2, '0')
+  return h ? `${h}:${String(m).padStart(2, '0')}:${r}` : `${m}:${r}`
+}
+
+const extractVideoId = (input) => {
+  const m = String(input).match(/(?:youtu\.be[/]|youtube\.com[/](?:watch\?(?:[^\s]*&)?v=|embed[/]|shorts[/]|live[/]|v[/]))([A-Za-z0-9_-]{11})/i)
   return m ? m[1] : null
 }
 
-async function getInfoById(videoId) {
+const track = (promise) => {
+  const box = { promise, value: null }
+  promise.then((v) => { box.value = v }, () => {})
+  return box
+}
+
+function onCooldown(userId) {
+  const now = Date.now()
+  if (cooldowns.size > 500) {
+    for (const [k, t] of cooldowns) {
+      if (now - t >= COOLDOWN_MS) cooldowns.delete(k)
+    }
+  }
+  const left = COOLDOWN_MS - (now - (cooldowns.get(userId) || 0))
+  if (left > 0) return Math.ceil(left / 1000)
+  cooldowns.set(userId, now)
+  return 0
+}
+
+const validId = (id) => /^[A-Za-z0-9_-]{11}$/.test(String(id))
+
+async function readCache(videoId) {
+  if (!validId(videoId)) return null
+  const file = path.join(CACHE_DIR, `${videoId}.mp3`)
   try {
-    const r = await yts(`https://www.youtube.com/watch?v=${videoId}`)
-    if (r.videos?.[0]) return r.videos[0]
+    const st = await fs.stat(file)
+    if (Date.now() - st.mtimeMs > CACHE_TTL) {
+      fs.rm(file, { force: true }).catch(() => {})
+      return null
+    }
+    return await fs.readFile(file)
+  } catch {
+    return null
+  }
+}
+
+async function writeCache(videoId, buf) {
+  if (!validId(videoId) || !buf?.length || buf.length > CACHE_MAX_FILE) return
+  try {
+    await fs.mkdir(CACHE_DIR, { recursive: true })
+    await fs.writeFile(path.join(CACHE_DIR, `${videoId}.mp3`), buf)
   } catch {}
+}
+
+async function sweepCache() {
   try {
-    const res = await axios.get(`https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`, { timeout: 10000 })
-    return { videoId, title: res.data.title || 'Sin título', channel: res.data.author_name || 'Desconocido', duration: null, thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, url: `https://www.youtube.com/watch?v=${videoId}` }
-  } catch { return { videoId, title: 'Sin título', channel: 'Desconocido', duration: null, thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`, url: `https://www.youtube.com/watch?v=${videoId}` } }
-}
-
-async function getKey(videoId) {
-  const res = await withTimeout(cnv.get(`${CNV}/sanity/key?id=${videoId}`), 10000, 'getKey')
-  return res.data.key
-}
-
-async function convert(key, videoId, format, videoQuality, audioBitrate) {
-  const res = await withTimeout(cnv.post(`${CNV}/converter`, new URLSearchParams({ link: `https://youtu.be/${videoId}`, format, audioBitrate: String(audioBitrate), videoQuality: String(videoQuality), filenameStyle: 'pretty', vCodec: 'h264' }).toString(), { headers: { 'Content-Type': 'application/x-www-form-urlencoded', accept: '*/*', key } }), 15000, 'convert')
-  return (res.data && res.data.url) || null
-}
-
-async function convertWithFallback(videoId, isAudio, wanted) {
-  try {
-    const key = await getKey(videoId)
-    const list = isAudio ? MP3_QUALITIES : MP4_QUALITIES
-    const start = list.indexOf(wanted)
-    const order = list.slice(start === -1 ? 0 : start)
-    for (const q of order) {
-      try {
-        const url = isAudio ? await convert(key, videoId, 'mp3', 720, q) : await convert(key, videoId, 'mp4', q, 128)
-        if (url) return { url, quality: isAudio ? `${q}kbps` : `${q}p`, source: 'cnv' }
-      } catch {}
+    const names = await fs.readdir(CACHE_DIR)
+    const now = Date.now()
+    const files = []
+    for (const n of names) {
+      const f = path.join(CACHE_DIR, n)
+      const st = await fs.stat(f).catch(() => null)
+      if (!st?.isFile()) continue
+      if (now - st.mtimeMs > CACHE_TTL) {
+        await fs.rm(f, { force: true })
+        continue
+      }
+      files.push({ f, size: st.size, t: st.mtimeMs })
+    }
+    let total = files.reduce((a, x) => a + x.size, 0)
+    files.sort((a, b) => a.t - b.t)
+    for (const x of files) {
+      if (total <= CACHE_MAX_BYTES) break
+      await fs.rm(x.f, { force: true })
+      total -= x.size
     }
   } catch {}
-  return null
 }
 
-async function getYTMP3_fallback(ytUrl) {
+function sweepSoon() {
+  const now = Date.now()
+  if (now - lastSweep < SWEEP_EVERY) return
+  lastSweep = now
+  sweepCache()
+}
+
+async function callApi(route, params) {
   try {
-    const apiUrl = global.APIs?.evogb?.url || global.evogb?.url
-    const apiKey = global.APIs?.evogb?.key || global.evogb?.key
-    if (!apiUrl || !apiKey) return null
-    const url = `${apiUrl}/dl/ytmp3?url=${encodeURIComponent(ytUrl)}&key=${apiKey}`
-    const res = await withTimeout(axios.get(url).then(r => r.data), 15000, 'ytmp3')
-    if (res?.status && res.data?.dl) return { url: res.data.dl, quality: res.data.quality || '128kbps', source: 'evo' }
-  } catch {}
-  return null
+    const res = await http_.get(`${BASE()}${route}`, {
+      params: { ...params, key: KEY() },
+      timeout: API_TIMEOUT,
+      headers: { accept: 'application/json' }
+    })
+    const body = res.data
+    if (body?.status === false) return null
+    const d = body?.data || body?.result
+    if (!d || typeof d !== 'object') return null
+    const dl = d.dl || d.download || d.download_url || d.url || d.audio || d.video
+    if (typeof dl !== 'string' || !/^https?:/i.test(dl)) return null
+    return {
+      dl,
+      title: str(d.title) || str(d.name),
+      quality: d.quality || d.calidad || null,
+      seconds: toSeconds(d.seconds ?? d.duration ?? d.timestamp ?? d.lengthSeconds)
+    }
+  } catch {
+    return null
+  }
 }
 
-async function getYTMP4_fallback(ytUrl, quality = '360p') {
+async function callCnv(videoId) {
   try {
-    const apiUrl = global.APIs?.evogb?.url || global.evogb?.url
-    const apiKey = global.APIs?.evogb?.key || global.evogb?.key
-    if (!apiUrl || !apiKey) return null
-    const url = `${apiUrl}/dl/ytmp4?url=${encodeURIComponent(ytUrl)}&quality=${quality}&key=${apiKey}`
-    const res = await withTimeout(axios.get(url).then(r => r.data), 15000, 'ytmp4')
-    if (res?.status && res.data?.dl) return { url: res.data.dl, quality: res.data.quality || quality, source: 'evo' }
+    const k = await http_.get(`${CNV}/sanity/key`, { params: { id: videoId }, timeout: 10000, headers: CNV_HEADERS })
+    const key = k.data?.key
+    if (!key) return null
+    const body = new URLSearchParams({
+      link: `https://youtu.be/${videoId}`,
+      format: 'mp3',
+      audioBitrate: '128',
+      videoQuality: '720',
+      filenameStyle: 'pretty',
+      vCodec: 'h264'
+    }).toString()
+    const res = await http_.post(`${CNV}/converter`, body, {
+      timeout: 20000,
+      headers: { ...CNV_HEADERS, 'content-type': 'application/x-www-form-urlencoded', accept: '*/*', key }
+    })
+    const dl = res.data?.url
+    if (typeof dl !== 'string' || !/^https?:/i.test(dl)) return null
+    return { dl, title: null, quality: '128kbps', seconds: 0 }
+  } catch {
+    return null
+  }
+}
+
+function race(tasks) {
+  return new Promise((resolve) => {
+    const pending = tasks.slice()
+    const timers = []
+    let active = 0
+    let over = false
+    const end = (v) => {
+      if (over) return
+      over = true
+      timers.forEach(clearTimeout)
+      resolve(v)
+    }
+    const settle = (v) => {
+      active--
+      if (over) return
+      if (v) return end(v)
+      if (active > 0) return
+      if (pending.length) launch(pending[0])
+      else end(null)
+    }
+    const launch = (t) => {
+      const i = pending.indexOf(t)
+      if (i < 0 || over) return
+      pending.splice(i, 1)
+      active++
+      t.run().then(settle, () => settle(null))
+    }
+    for (const t of tasks) {
+      if (t.delay > 0) timers.push(setTimeout(() => launch(t), t.delay))
+      else launch(t)
+    }
+  })
+}
+
+function tasksFor(input, videoId, infoBox) {
+  const evoDirect = (u) => callApi('/dl/ytmp3', { url: u })
+  const evoSearch = (q) => callApi('/dl/youtubeplay', { query: q, q, type: 'audio' })
+  const evoPrivate = (q) => callApi('/dl/youtubeplay-private', { query: q, q, type: 'audio' })
+  if (videoId) {
+    const u = watchUrl(videoId)
+    return [
+      { name: 'private', delay: 0, run: () => evoPrivate(u) },
+      { name: 'cnv', delay: 0, run: () => callCnv(videoId) },
+      { name: 'ytmp3', delay: 0, run: () => evoDirect(u) },
+      { name: 'youtubeplay', delay: STAGGER_MS, run: () => evoSearch(u) }
+    ]
+  }
+  return [
+    { name: 'private', delay: 0, run: () => evoPrivate(input) },
+    { name: 'youtubeplay', delay: 0, run: () => evoSearch(input) },
+    {
+      name: 'cnv',
+      delay: 0,
+      run: async () => {
+        const info = await infoBox.promise
+        return info?.videoId ? callCnv(info.videoId) : null
+      }
+    },
+    {
+      name: 'ytmp3',
+      delay: STAGGER_MS,
+      run: async () => {
+        const info = await infoBox.promise
+        return info?.url ? evoDirect(info.url) : null
+      }
+    }
+  ]
+}
+
+async function resolveMedia(input, videoId, infoBox) {
+  const t0 = Date.now()
+  const tasks = tasksFor(input, videoId, infoBox)
+  const wrap = (t) => async () => {
+    const r = await t.run()
+    return r ? { ...r, via: t.name } : null
+  }
+  const found = await race(tasks.map((t) => ({ delay: t.delay, run: wrap(t) })))
+  if (!found) return null
+  console.log(`[play] audio api ${found.via} ${Date.now() - t0}ms`)
+  const other = tasks.find((t) => t.name !== found.via) || tasks[0]
+  return { ...found, fallback: wrap(other) }
+}
+
+const fromYts = (v) => ({
+  videoId: v.videoId,
+  title: v.title || 'Sin título',
+  channel: v.author?.name || 'Desconocido',
+  seconds: Number(v.seconds) || toSeconds(v.timestamp),
+  views: Number(v.views) || 0,
+  thumbnail: v.thumbnail || thumbUrl(v.videoId),
+  url: v.url || watchUrl(v.videoId)
+})
+
+async function searchInfo(query) {
+  try {
+    const r = await withTimeout(yts(query), SEARCH_TIMEOUT)
+    const v = r?.videos?.[0]
+    return v ? fromYts(v) : null
+  } catch {
+    return null
+  }
+}
+
+async function idInfo(videoId) {
+  try {
+    const v = await withTimeout(yts({ videoId }), SEARCH_TIMEOUT)
+    if (v?.title) return fromYts({ ...v, videoId })
   } catch {}
-  return null
+  const base = {
+    videoId,
+    title: 'Sin título',
+    channel: 'Desconocido',
+    seconds: 0,
+    views: 0,
+    thumbnail: thumbUrl(videoId),
+    url: watchUrl(videoId)
+  }
+  try {
+    const { data } = await http_.get('https://www.youtube.com/oembed', {
+      params: { url: watchUrl(videoId), format: 'json' },
+      timeout: 6000
+    })
+    return { ...base, title: data?.title || base.title, channel: data?.author_name || base.channel }
+  } catch {
+    return base
+  }
 }
 
-async function getDownloadUrl(videoId, ytUrl, isAudio, wanted) {
-  let result = await convertWithFallback(videoId, isAudio, wanted)
-  if (result) return result
-  if (isAudio) result = await getYTMP3_fallback(ytUrl)
-  else result = await getYTMP4_fallback(ytUrl, `${wanted}p`)
-  return result
+const getInfo = (videoId, input) => (videoId ? idInfo(videoId) : searchInfo(input))
+
+async function sendCard(sock, chatId, info, mode, options) {
+  const doc = mode === 'documento'
+  const wait = doc
+    ? '> ❒ _Preparando tu documento..._'
+    : '> ✧ _Descargando tu audio..._'
+  const long = !doc ? '' : info.seconds > AUDIO_MAX_SECONDS ? '\n> ✦ Dura más de 30 min, por eso va como documento.' : ''
+  const caption =
+    `♫₊˚｡･:*:･ﾟ★ 𝗣𝗟𝗔𝗬 ★ﾟ･:*:･｡˚₊♬\n\n` +
+    `♬˚₊‧⋆｡˚ *${info.title}* ˚｡⋆‧₊˚♬\n\n` +
+    `❖⋆˚₊‧✧ ᴄᴀɴᴀʟ ⟢ \`${info.channel}\`\n` +
+    `ⴵ⋆˚₊‧✧ ᴅᴜʀᴀᴄɪóɴ ⟢ \`${info.seconds ? fmtTime(info.seconds) : 'Desconocida'}\`\n` +
+    `❀⋆˚₊‧✧ ᴠɪsᴛᴀs ⟢ \`${info.views ? info.views.toLocaleString() : 'Desconocido'}\`\n` +
+    `♫⋆˚₊‧✧ ꜰᴏʀᴍᴀᴛᴏ ⟢ \`${doc ? 'Documento' : 'Audio'}\`\n` +
+    `➩⋆˚₊‧✧ ʟɪɴᴋ ⟢ ${info.url}\n\n` +
+    `${wait}${long}`
+  if (info.thumbnail) {
+    try {
+      return await sock.sendMessage(chatId, { image: { url: info.thumbnail }, caption }, options)
+    } catch {}
+  }
+  return sock.sendMessage(chatId, { text: caption }, options)
 }
 
-function limpiarTexto(t = '') { return String(t).replace(/[\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) }
-function formatearDuracion(s = 0) { s = Number(s) || 0; const h = Math.floor(s / 3600); const m = Math.floor((s % 3600) / 60); const r = Math.floor(s % 60); return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}` : `${m}:${String(r).padStart(2, '0')}` }
-function parseQualityArg(arg) {
-  if (!arg) return null
-  const cleaned = String(arg).toLowerCase().replace('p', '').replace('kbps', '')
-  const num = parseInt(cleaned, 10)
-  if (MP4_QUALITIES.includes(num)) return num
-  return null
+async function getBuffer(url, via) {
+  const res = await http_.get(url, {
+    headers: via === 'cnv' ? CNV_HEADERS : undefined,
+    responseType: 'arraybuffer',
+    timeout: 120000,
+    maxContentLength: MAX_BUFFER,
+    maxBodyLength: MAX_BUFFER
+  })
+  return Buffer.from(res.data)
+}
+
+async function sendMedia(sock, chatId, field, data, content, options) {
+  try {
+    await sock.sendMessage(chatId, { [field]: { url: data.dl }, ...content }, options)
+    return
+  } catch {}
+  const buf = await getBuffer(data.dl, data.via)
+  await sock.sendMessage(chatId, { [field]: buf, ...content }, options)
+}
+
+async function sendResolved({ sock, chatId, info, resolved, options, forceDoc, cached, cacheId }) {
+  const secs = Number(info?.seconds) || resolved?.seconds || 0
+  const title = info?.title || resolved?.title || 'Sin título'
+  if (secs > MAX_SECONDS) throw tooLong(secs, title)
+  const name = clean(title) || 'audio'
+  const field = forceDoc || secs > AUDIO_MAX_SECONDS ? 'document' : 'audio'
+  const content = { mimetype: 'audio/mpeg', fileName: `${name}.mp3` }
+  const t0 = Date.now()
+  if (cached) {
+    await sock.sendMessage(chatId, { [field]: cached, ...content }, options)
+    console.log(`[play] ${field} cache envio ${Date.now() - t0}ms`)
+    return
+  }
+  const buffered = secs <= AUDIO_MAX_SECONDS
+  const sendBuffered = async (d) => {
+    const t1 = Date.now()
+    const buf = await getBuffer(d.dl, d.via)
+    console.log(`[play] descarga ${Date.now() - t1}ms ${(buf.length / 1048576).toFixed(1)}MB`)
+    await sock.sendMessage(chatId, { [field]: buf, ...content }, options)
+    writeCache(cacheId, buf)
+  }
+  const push = (d) => (buffered ? sendBuffered(d) : sendMedia(sock, chatId, field, d, content, options))
+  try {
+    await push(resolved)
+    console.log(`[play] ${field} envio ${Date.now() - t0}ms`)
+  } catch (e) {
+    console.error(`[play] envío ${field} (${resolved.via}):`, e?.message || e)
+    const alt = await resolved.fallback()
+    if (!alt) throw e
+    await push(alt)
+  }
+}
+
+async function playDirect({ sock, chatId, input, videoId, options, forceDoc }) {
+  const infoBox = track(getInfo(videoId, input))
+  let hit = videoId ? await readCache(videoId) : null
+  const mediaP = hit ? null : resolveMedia(input, videoId, infoBox)
+  if (mediaP) mediaP.catch(() => {})
+  const info = await withTimeout(infoBox.promise, INFO_GRACE)
+  if (info && info.seconds > MAX_SECONDS) throw tooLong(info.seconds, info.title)
+  const cacheId = videoId || info?.videoId
+  if (!hit && info?.videoId) hit = await readCache(info.videoId)
+  if (info) {
+    const mode = forceDoc || info.seconds > AUDIO_MAX_SECONDS ? 'documento' : 'audio'
+    await sendCard(sock, chatId, info, mode, options).catch(() => {})
+  }
+  const finalInfo = info || infoBox.value
+  if (hit) return sendResolved({ sock, chatId, info: finalInfo, options, forceDoc, cached: hit, cacheId })
+  const resolved = await mediaP
+  if (!resolved) throw userError('No se pudo obtener el audio, intenta de nuevo.')
+  await sendResolved({ sock, chatId, info: finalInfo, resolved, options, forceDoc, cacheId })
 }
 
 export default {
- // command: ['play', 'mp3', 'ytaudio', 'yta', 'playaudio'],
+  command: ['play', 'mp3', 'ytaudio', 'yta', 'playaudio', 'playdoc', 'mp3doc'],
   category: 'downloader',
-  run: async ({ sock, msg, text, args, usedPrefix, command }) => {
-    const chatId = msg.chat
-    const options = chatId.endsWith('@newsletter') ? undefined : { quoted: msg }
-    let q = text?.trim() || args.join(' ').trim()
-    if (!q) return sock.sendMessage(chatId, { text: `Usa: *${usedPrefix}${command}* <nombre o link> [calidad]` }, options)
+  description: 'busca y descarga audio de youtube; playdoc lo envía como documento.',
+  run: async ({ sock, msg, text, args, usedPrefix, command, isOwner, isDev, isStaff }) => {
+    const chatId = msg.chat || msg.key?.remoteJid
+    const options = noQuote(chatId) ? undefined : { quoted: msg }
+    const prefix = usedPrefix || '#'
+    const react = (emoji) => sock.sendMessage(chatId, { react: { text: emoji, key: msg.key } }).catch(() => {})
+    const say = (t) => sock.sendMessage(chatId, { text: t }, options).catch(() => {})
 
-    const cmd = command.toLowerCase()
-    const isDirectAudio = ['mp3', 'ytaudio', 'yta', 'playaudio'].includes(cmd)
-    const isDirectVideo = ['mp4', 'ytvideo', 'ytv', 'playvid'].includes(cmd)
-
-    let wantedMP4 = DEFAULT_MP4
-    let wantedMP3 = DEFAULT_MP3
-
-    let splitArgs = q.split(/\s+/)
-    let lastArg = splitArgs[splitArgs.length - 1]
-    let qualityFromArg = parseQualityArg(lastArg)
-    if (qualityFromArg) {
-      wantedMP4 = qualityFromArg
-      splitArgs.pop()
-      q = splitArgs.join(' ')
+    const raw = String(text || (Array.isArray(args) ? args.join(' ') : '')).trim()
+    const parts = raw.split(/\s+/).filter(Boolean)
+    if (!parts.length) {
+      return say(
+        `♫₊˚｡･:*:･ﾟ★ 𝗣𝗟𝗔𝗬 ★ﾟ･:*:･｡˚₊♬\n\n` +
+        `> ✧ _Busca y descarga audio de YouTube._\n\n` +
+        `❖⋆˚₊‧✧ ɴᴏᴍʙʀᴇ ⟢ \`${prefix}${command} <canción>\`\n` +
+        `➩⋆˚₊‧✧ ʟɪɴᴋ ⟢ \`${prefix}${command} <link de YouTube>\`\n` +
+        `❀⋆˚₊‧✧ ᴇᴊᴇᴍᴘʟᴏ ⟢ \`${prefix}${command} Bad Bunny Monaco\``
+      )
     }
 
-    await sock.sendMessage(chatId, { react: { text: '🕒', key: msg.key } })
+    if (!(isOwner || isDev || isStaff)) {
+      const wait = onCooldown(msg.sender || msg.key?.participant || chatId)
+      if (wait) return say(`《✧》Espera *${wait}s* para volver a usar este comando.`)
+    }
+
+    sweepSoon()
+
+    const input = parts.join(' ')
+    const videoId = extractVideoId(input)
+
+    react('🕒')
 
     try {
-      let info
-      const vid = extractVideoId(q)
-      if (vid) {
-        const r = await yts(`https://www.youtube.com/watch?v=${vid}`)
-        info = r.videos?.[0] || await getInfoById(vid)
-      } else {
-        info = await searchFirst(q)
-      }
-      if (!info) return sock.sendMessage(chatId, { text: 'No hay resultados' }, options)
-
-      const secs = Number(info.seconds) || toSeconds(info.duration) || toSeconds(info.timestamp)
-      if (secs && secs > MAX_SECONDS) return sock.sendMessage(chatId, { text: `Video muy largo` }, options)
-
-      const title = info.title || 'Sin título'
-      const channel = info.author?.name || info.channel || 'Desconocido'
-      const duration = info.timestamp || info.duration || formatearDuracion(secs)
-      const views = info.views ? Number(info.views).toLocaleString() : 'Desconocido'
-      const videoId = info.videoId || extractVideoId(info.url)
-      const ytUrl = `https://www.youtube.com/watch?v=${videoId}`
-
-      if (isDirectAudio) {
-        let infoMsg = `➩ *${title}*\n\n> ❖ Canal › *${channel}*\n> ⴵ Duración › *${duration}*\n> ❀ Vistas › *${views}*\n> ❒ Link › ${info.url}\n\n> _Descargando audio..._`
-        try {
-          const buf = await getBuffer(info.thumbnail)
-          await sock.sendMessage(chatId, { image: buf, caption: infoMsg }, options)
-        } catch { await sock.sendMessage(chatId, { text: infoMsg }, options) }
-        const result = await getDownloadUrl(videoId, ytUrl, true, wantedMP3)
-        if (!result) return sock.sendMessage(chatId, { text: '❌ No se pudo descargar.' }, options)
-        const safeName = limpiarTexto(title)
-        try {
-          await sock.sendMessage(chatId, { audio: { url: result.url }, mimetype: 'audio/mpeg', fileName: `${safeName}.mp3` }, options)
-        } catch {
-          const res = await cnv.get(result.url, { responseType: 'arraybuffer', timeout: 180000 })
-          await sock.sendMessage(chatId, { audio: Buffer.from(res.data), mimetype: 'audio/mpeg', fileName: `${safeName}.mp3` }, options)
-        }
-        await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } })
-        return
-      }
-
-      if (isDirectVideo) {
-        let infoMsg = `➩ *${title}*\n\n> ❖ Canal › *${channel}*\n> ⴵ Duración › *${duration}*\n> ❀ Vistas › *${views}*\n> ❒ Link › ${info.url}\n\n> _Descargando video ${wantedMP4}p..._`
-        try {
-          const buf = await getBuffer(info.thumbnail)
-          await sock.sendMessage(chatId, { image: buf, caption: infoMsg }, options)
-        } catch { await sock.sendMessage(chatId, { text: infoMsg }, options) }
-        const result = await getDownloadUrl(videoId, ytUrl, false, wantedMP4)
-        if (!result) return sock.sendMessage(chatId, { text: '❌ No se pudo descargar.' }, options)
-        const safeName = limpiarTexto(title)
-        try {
-          await sock.sendMessage(chatId, { video: { url: result.url }, mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption: `➩ ${title}\n✎ ${result.quality} [${result.source}]` }, options)
-        } catch {
-          const res = await cnv.get(result.url, { responseType: 'arraybuffer', timeout: 180000 })
-          await sock.sendMessage(chatId, { video: Buffer.from(res.data), mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption: `➩ ${title}` }, options)
-        }
-        await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } })
-        return
-      }
-
-      let infoMessage = `➩ *${title}*\n\n`
-      infoMessage += `> ❖ Canal › *${channel}*\n`
-      infoMessage += `> ⴵ Duración › *${duration}*\n`
-      infoMessage += `> ❀ Vistas › *${views}*\n`
-      infoMessage += `> ❒ Link › ${info.url}\n\n`
-      if (wantedMP4 !== DEFAULT_MP4) infoMessage += `> Calidad solicitada: *${wantedMP4}p*\n\n`
-      infoMessage += `Responde con *mp3* / *ytaudio* o *mp4* / *ytvideo* o toca el botón`
-
-      const buttons = [
-        { buttonId: `ytaudio|${videoId}|${wantedMP3}`, buttonText: { displayText: '🎧 MP3' }, type: 1 },
-        { buttonId: `ytvideo|${videoId}|${wantedMP4}`, buttonText: { displayText: `🎥 MP4 ${wantedMP4}p` }, type: 1 }
-      ]
-
-      let sent
-      try {
-        const buf = await getBuffer(info.thumbnail)
-        sent = await sock.sendMessage(chatId, { image: buf, caption: infoMessage, buttons, footer: 'Elige una opción' }, options)
-      } catch { sent = await sock.sendMessage(chatId, { text: infoMessage, buttons, footer: 'Elige una opción' }, options) }
-
-      const sentId = sent.key.id
-      let uses = 0
-      const usedTypes = new Set()
-      const processedIds = new Set()
-
-      const collector = async (upsert) => {
-        const m = upsert.messages?.[0]
-        if (!m || m.key.remoteJid !== chatId) return
-        if (processedIds.has(m.key.id)) return
-        const btnId = m.message?.buttonsResponseMessage?.selectedButtonId || m.message?.templateButtonReplyMessage?.selectedId || ''
-        const raw = (m.message?.conversation || m.message?.extendedTextMessage?.text || '').toLowerCase().trim()
-        let type, vId, wanted
-        if (btnId) {
-          const p = btnId.split('|')
-          type = p[0]; vId = p[1]; wanted = parseInt(p[2], 10)
-        } else {
-          const ctx = m.message?.extendedTextMessage?.contextInfo
-          if (ctx?.stanzaId !== sentId) return
-          if (['mp3', 'audio', 'ytaudio', 'a', 'ytmp3', 'yta', 'play'].includes(raw)) { type = 'ytaudio'; vId = videoId; wanted = wantedMP3 }
-          else if (['mp4', 'video', 'ytvideo', 'v', 'ytmp4', 'ytv', 'play2'].includes(raw)) { type = 'ytvideo'; vId = videoId; wanted = wantedMP4 }
-          else return
-        }
-        if (usedTypes.has(type)) return
-        if (uses >= 2) return
-        processedIds.add(m.key.id)
-        usedTypes.add(type)
-        uses++
-        if (uses >= 2) { clearTimeout(timer); sock.ev.off('messages.upsert', collector) }
-        try {
-          await sock.sendMessage(chatId, { react: { text: '🕒', key: m.key } })
-          const isAudio = type === 'ytaudio'
-          const url = `https://www.youtube.com/watch?v=${vId}`
-          const finalWanted = isAudio ? (wanted || wantedMP3) : (wanted || wantedMP4)
-          const result = await getDownloadUrl(vId, url, isAudio, finalWanted)
-          if (!result) return sock.sendMessage(chatId, { text: '❌ No se pudo descargar (cnv + evo fallaron).' }, { quoted: m })
-          const safeName = limpiarTexto(title)
-          if (isAudio) {
-            try { await sock.sendMessage(chatId, { audio: { url: result.url }, mimetype: 'audio/mpeg', fileName: `${safeName}.mp3` }, { quoted: m }) }
-            catch {
-              const res = await cnv.get(result.url, { responseType: 'arraybuffer', timeout: 180000 })
-              await sock.sendMessage(chatId, { audio: Buffer.from(res.data), mimetype: 'audio/mpeg', fileName: `${safeName}.mp3` }, { quoted: m })
-            }
-          } else {
-            try { await sock.sendMessage(chatId, { video: { url: result.url }, mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption: `➩ ${title}\n✎ ${result.quality} [${result.source}]` }, { quoted: m }) }
-            catch {
-              const res = await cnv.get(result.url, { responseType: 'arraybuffer', timeout: 180000 })
-              await sock.sendMessage(chatId, { video: Buffer.from(res.data), mimetype: 'video/mp4', fileName: `${safeName}.mp4`, caption: `➩ ${title}` }, { quoted: m })
-            }
-          }
-          await sock.sendMessage(chatId, { react: { text: '✅', key: m.key } })
-        } catch (e) {
-          await sock.sendMessage(chatId, { text: `Error: ${e.message}` }, { quoted: m })
-        }
-      }
-
-      sock.ev.on('messages.upsert', collector)
-      const timer = setTimeout(async () => {
-        try { sock.ev.off('messages.upsert', collector) } catch {}
-        if (uses === 0) {
-          const timeMsg = `《✧》 *Tiempo de descarga agotado*\n\n> No seleccionaste ninguna opción a tiempo.\n> Vuelve a usar *${usedPrefix}${command}* y elige un servicio de descarga.\n\n> ⏰ *Límite: 10 minutos*`
-          await sock.sendMessage(chatId, { text: timeMsg }, options)
-        }
-      }, TIMEOUT_MS)
-
-      await sock.sendMessage(chatId, { react: { text: '✅', key: msg.key } })
+      await playDirect({ sock, chatId, input, videoId, options, forceDoc: DOC_CMDS.has(String(command).toLowerCase()) })
+      react('✅')
     } catch (e) {
-      await sock.sendMessage(chatId, { text: `Error: ${e.message}` }, { quoted: msg })
+      console.error('[play]', e?.message || e)
+      react('❌')
+      say(e?.user ? (e.raw ? e.message : `《✧》${e.message}`) : 'No se pudo completar la descarga, intenta de nuevo.')
     }
   }
 }
