@@ -19,7 +19,7 @@ global.inv = [
 //  '<numero>',
 ];
 
-global.dev = "Created by @mai";
+global.dev = "Created by @Alejandro";
 global.links = {
   api: 'https://api.evogb.org',
   channel: "https://whatsapp.com/channel/0029Vb9YDIBGk1FkaGJxGR2g",
@@ -40,7 +40,7 @@ global.APIs = {
   delirius: { url: "https://api.delirius.online", key: null },
   zenzxz: { url: "https://api.zenzxz.my.id", key: null },
   siputzx: { url: "https://app.siputzx.my.id", key: null },
-  evogb: { url: "https://api.evogb.org", key: null }
+  evogb: { url: "https://api.evogb.org", key: "Apex-Predator2010" }
 };
 
 global.msgglobal = '✿⸝꙳.˖ Ocurrió un problema, contacte al creador';
